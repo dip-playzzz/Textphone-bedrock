@@ -1,0 +1,23 @@
+add_rules("mode.release")
+
+package("preloader")
+    add_urls("https://github.com/LiteLDev/preloader-android.git")
+    add_versions("main", "main")
+    add_deps("cmake")
+    on_install("android", function (package)
+        import("package.tools.cmake").install(package)
+    end)
+package_end()
+
+add_requires("preloader", "fmt")
+add_requires("nlohmann_json v3.11.3")
+
+target("TextPhone")
+    set_kind("shared")
+    set_languages("c++20")
+    set_runtimes("c++_shared")
+    add_files("src/main.cpp")
+    add_packages("preloader", "fmt", "nlohmann_json")
+    add_cxflags("-fPIC", "-O2")
+    add_shflags("-Wl,-z,max-page-size=16384", "-Wl,-soname,libTextPhone.so")
+    add_links("android", "log")
