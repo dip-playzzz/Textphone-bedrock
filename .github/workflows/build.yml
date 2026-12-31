@@ -10,6 +10,11 @@ jobs:
         id: ndk
         with:
           ndk-version: r28c
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: python3 scripts/dex.py
       - run: |
           xmake f -y -p android -a arm64-v8a -m release --ndk=${{ steps.ndk.outputs.ndk-path }}
           xmake -y

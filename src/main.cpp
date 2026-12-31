@@ -1,6 +1,9 @@
-// TextPhone probe 0.0.1: log-only test for Minecraft 1.26.71.01 (arm64).
+// TextPhone 0.1.0: phone UI, receive, command logger for Minecraft 1.26.71.01 (arm64).
 // Watches the TextPacket virtual functions. It changes no game data.
 #include <pl/Mod.hpp>
+#include <jni.h>
+#include <dlfcn.h>
+#include "Dex.hpp"
 #include <android/log.h>
 #include <link.h>
 #include <sys/mman.h>
@@ -20,9 +23,15 @@ namespace {
 constexpr uintptr_t kTable = 0x13cf4f08;  // slot 0 = getName
 constexpr uintptr_t kExpected[9] = {0xcd96cc4, 0xcd97808, 0xc37aea4, 0xcd96ce4, 0xcd96ec8,
                                     0xcd9745c, 0xcd96ed8, 0xc37b2f4, 0xcd977f8};
-uintptr_t gOriginal[9];
+constexpr uintptr_t kCommandTable = 0x13ca25d0;
+constexpr uintptr_t kCommand[9] = {0xbe8ed70, 0xbe8f8b4, 0xc37aea4, 0xbe8ed90, 0xbe8ef74,
+                                   0xbe8f508, 0xbe8ef84, 0xc37b2f4, 0xbe8f8a4};
+uintptr_t gOriginal[18];
+JavaVM* gVm = nullptr;
+jclass gPhone = nullptr;
+jmethodID gReceive = nullptr;
 uintptr_t* gSlots = nullptr;
-std::atomic<int> gCount[9];
+std::atomic<int> gCount[18];
 std::mutex gLogLock;
 
 void logLine(const char* format, ...) {
@@ -65,13 +74,92 @@ void dump(const char* label, uintptr_t address, size_t size) {
         logLine("%s+%03zx %s|%s|", label, at, hex, ascii);
     }
 }
+
+// Reads an Android libc++ std::string, short or long form.
+bool readString(uintptr_t at, std::string& out) {
+    unsigned char raw[24];
+    if (!safeRead(at, raw, sizeof raw)) return false;
+    size_t size = raw[0] >> 1;
+    uintptr_t data = at + 1;
+    if (raw[0] & 1) {
+        memcpy(&size, raw + 8, 8);
+        memcpy(&data, raw + 16, 8);
+    }
+    if (size > 1024) return false;
+    out.resize(size);
+    return size == 0 || safeRead(data, out.data(), size);
+}
+
+JNIEnv* environment() {
+    JNIEnv* env = nullptr;
+    if (!gVm) return nullptr;
+    if (gVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK &&
+        gVm->AttachCurrentThreadAsDaemon(&env, nullptr) != JNI_OK) return nullptr;
+    return env;
+}
+
+jbyteArray bytes(JNIEnv* env, const void* data, size_t size) {
+    jbyteArray array = env->NewByteArray(size);
+    env->SetByteArrayRegion(array, 0, size, static_cast<const jbyte*>(data));
+    return array;
+}
+
+void deliver(uintptr_t packet) {
+    unsigned char type = 0;
+    std::string from, text;
+    if (!gReceive || !safeRead(packet + 0x88, &type, 1) || type != 7) return;
+    if (!readString(packet + 0x90, from) || !readString(packet + 0xa8, text)) return;
+    if (text.rfind("#phone ", 0) != 0) return;
+    JNIEnv* env = environment();
+    if (!env || env->PushLocalFrame(8)) return;
+    env->CallStaticVoidMethod(gPhone, gReceive, bytes(env, from.data(), from.size()),
+                              bytes(env, text.data() + 7, text.size() - 7));
+    env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+}
+
+bool startUi() {
+    if (!gVm) {
+        void* lib = dlopen("libnativehelper.so", RTLD_NOW);
+        auto get = lib ? reinterpret_cast<jint (*)(JavaVM**, jsize, jsize*)>(dlsym(lib, "JNI_GetCreatedJavaVMs")) : nullptr;
+        jsize count = 0;
+        if (!get || get(&gVm, 1, &count) != JNI_OK || !count) return false;
+    }
+    JNIEnv* env = environment();
+    if (!env || env->PushLocalFrame(32)) return false;
+    bool ok = false;
+    do {
+        jclass loaders = env->FindClass("java/lang/ClassLoader");
+        jobject parent = env->CallStaticObjectMethod(loaders,
+            env->GetStaticMethodID(loaders, "getSystemClassLoader", "()Ljava/lang/ClassLoader;"));
+        jclass dex = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+        jobject buffer = env->NewDirectByteBuffer(const_cast<unsigned char*>(kDex), sizeof kDex);
+        jobject loader = env->NewObject(dex,
+            env->GetMethodID(dex, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"), buffer, parent);
+        if (env->ExceptionCheck()) break;
+        jobject found = env->CallObjectMethod(loader,
+            env->GetMethodID(loaders, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
+            env->NewStringUTF("textphone.Phone"));
+        if (env->ExceptionCheck() || !found) break;
+        gPhone = static_cast<jclass>(env->NewGlobalRef(found));
+        env->CallStaticVoidMethod(gPhone, env->GetStaticMethodID(gPhone, "start", "()V"));
+        if (env->ExceptionCheck()) break;
+        gReceive = env->GetStaticMethodID(gPhone, "receive", "([B[B)V");
+        ok = gReceive != nullptr;
+    } while (false);
+    if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+    env->PopLocalFrame(nullptr);
+    return ok;
+}
 }  // namespace
 
 extern "C" uintptr_t tpBefore(uint64_t slot) { return gOriginal[slot]; }
 
 extern "C" void tpAfter(uint64_t slot, uintptr_t packet) {
+    if (slot == 3) return deliver(packet);  // incoming chat
+    if (slot < 9) return;
     int n = gCount[slot].fetch_add(1);
-    if (n >= 6) return;
+    if (n >= 3) return;
     logLine("=== slot %llu call %d packet %lx", (unsigned long long)slot, n, packet);
     dump("obj", packet, 0xC0);
     for (size_t at = 0; at < 0xC0; at += 8) {
@@ -103,6 +191,15 @@ TPSTUB 5
 TPSTUB 6
 TPSTUB 7
 TPSTUB 8
+TPSTUB 9
+TPSTUB 10
+TPSTUB 11
+TPSTUB 12
+TPSTUB 13
+TPSTUB 14
+TPSTUB 15
+TPSTUB 16
+TPSTUB 17
 
 .macro TPARGS op
     \op x0, x1, [sp, #16]
@@ -148,15 +245,31 @@ tpCommon:
     .cfi_endproc
 )");
 
-extern "C" void tpStub1(), tpStub2(), tpStub3(), tpStub4(), tpStub5(), tpStub6(), tpStub7(), tpStub8();
+extern "C" void tpStub1(), tpStub2(), tpStub3(), tpStub4(), tpStub5(), tpStub6(), tpStub7(), tpStub8(), tpStub9(), tpStub10(), tpStub11(), tpStub12(), tpStub13(), tpStub14(), tpStub15(), tpStub16(), tpStub17();
 
 namespace {
-bool write(int slot, uintptr_t value) {
-    uintptr_t page = reinterpret_cast<uintptr_t>(gSlots + slot) & ~(uintptr_t)(sysconf(_SC_PAGESIZE) - 1);
+bool write(uintptr_t* slot, uintptr_t value) {
     size_t size = sysconf(_SC_PAGESIZE);
-    if (mprotect(reinterpret_cast<void*>(page), size, PROT_READ | PROT_WRITE)) return false;
-    __atomic_store_n(gSlots + slot, value, __ATOMIC_SEQ_CST);
-    mprotect(reinterpret_cast<void*>(page), size, PROT_READ);
+    void* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(slot) & ~(size - 1));
+    if (mprotect(page, size, PROT_READ | PROT_WRITE)) return false;
+    __atomic_store_n(slot, value, __ATOMIC_SEQ_CST);
+    mprotect(page, size, PROT_READ);
+    return true;
+}
+
+bool watch(uintptr_t base, uintptr_t table, const uintptr_t* expected, int first) {
+    auto* slots = reinterpret_cast<uintptr_t*>(base + table);
+    void (*stubs[18])() = {nullptr, tpStub1, tpStub2, tpStub3, tpStub4, tpStub5, tpStub6, tpStub7, tpStub8,
+        tpStub9, tpStub10, tpStub11, tpStub12, tpStub13, tpStub14, tpStub15, tpStub16, tpStub17};
+    for (int i = 0; i < 9; ++i) {
+        uintptr_t value = 0;
+        if (!safeRead(reinterpret_cast<uintptr_t>(slots + i), &value, 8) || value != base + expected[i]) return false;
+        gOriginal[first + i] = value;
+    }
+    // Text: only the incoming slot. Commands: every slot after getName, for logging.
+    for (int i = 1; i < 9; ++i)
+        if (first ? true : i == 3)
+            if (!write(slots + i, reinterpret_cast<uintptr_t>(stubs[first + i]))) return false;
     return true;
 }
 
@@ -171,18 +284,12 @@ void install() {
         if (!base) usleep(100000);
     }
     if (!base) return logLine("libminecraftpe.so not found");
-    sleep(3);  // let relocation finish
-    gSlots = reinterpret_cast<uintptr_t*>(base + kTable);
-    void (*stubs[9])() = {nullptr, tpStub1, tpStub2, tpStub3, tpStub4, tpStub5, tpStub6, tpStub7, tpStub8};
-    for (int i = 0; i < 9; ++i) {
-        uintptr_t value = 0;
-        if (!safeRead(reinterpret_cast<uintptr_t>(gSlots + i), &value, 8) || value != base + kExpected[i])
-            return logLine("wrong game version (slot %d), nothing changed", i);
-        gOriginal[i] = value;
-    }
-    for (int i = 1; i < 9; ++i)
-        if (!write(i, reinterpret_cast<uintptr_t>(stubs[i]))) logLine("could not watch slot %d", i);
-    logLine("probe ready");
+    sleep(3);
+    bool ui = false;
+    for (int i = 0; i < 30 && !(ui = startUi()); ++i) sleep(1);
+    logLine(ui ? "phone ready" : "phone UI failed");
+    logLine(watch(base, kTable, kExpected, 0) ? "receiving" : "receive hook failed");
+    logLine(watch(base, kCommandTable, kCommand, 9) ? "command logger ready" : "command logger failed");
 }
 
 class TextPhone {
