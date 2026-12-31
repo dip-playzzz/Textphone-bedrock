@@ -1,4 +1,4 @@
-// TextPhone 0.1.0: phone UI, receive, command logger for Minecraft 1.26.71.01 (arm64).
+// TextPhone 0.2.0: phone UI, receive, command logger for Minecraft 1.26.71.01 (arm64).
 // Watches the TextPacket virtual functions. It changes no game data.
 #include <pl/Mod.hpp>
 #include <jni.h>
@@ -27,6 +27,7 @@ constexpr uintptr_t kCommandTable = 0x13ca25d0;
 constexpr uintptr_t kCommand[9] = {0xbe8ed70, 0xbe8f8b4, 0xc37aea4, 0xbe8ed90, 0xbe8ef74,
                                    0xbe8f508, 0xbe8ef84, 0xc37b2f4, 0xbe8f8a4};
 uintptr_t gOriginal[18];
+uintptr_t gBase = 0;
 JavaVM* gVm = nullptr;
 jclass gPhone = nullptr;
 jmethodID gReceive = nullptr;
@@ -161,6 +162,16 @@ extern "C" void tpAfter(uint64_t slot, uintptr_t packet) {
     int n = gCount[slot].fetch_add(1);
     if (n >= 3) return;
     logLine("=== slot %llu call %d packet %lx", (unsigned long long)slot, n, packet);
+    // Return addresses (as library offsets) show which functions led here.
+    auto fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    for (int depth = 0; depth < 24 && fp; ++depth) {
+        uintptr_t frame[2];
+        if (!safeRead(fp, frame, sizeof frame)) break;
+        uintptr_t offset = frame[1] - gBase;
+        if (offset < 0x14000000) logLine("trace slot %llu #%d +0x%lx", (unsigned long long)slot, depth, offset);
+        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
     dump("obj", packet, 0xC0);
     for (size_t at = 0; at < 0xC0; at += 8) {
         uintptr_t p = 0;
@@ -284,6 +295,7 @@ void install() {
         if (!base) usleep(100000);
     }
     if (!base) return logLine("libminecraftpe.so not found");
+    gBase = base;
     sleep(3);
     bool ui = false;
     for (int i = 0; i < 30 && !(ui = startUi()); ++i) sleep(1);

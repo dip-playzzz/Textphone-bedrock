@@ -12,8 +12,8 @@ import java.util.*;
 
 public final class Phone {
     private static final Handler UI = new Handler(Looper.getMainLooper());
-    private static final LinkedHashMap<String, List<String>> CHATS = new LinkedHashMap<>();
-    private static final Set<String> UNREAD = new HashSet<>();
+    private static final TreeMap<String, List<String>> CHATS = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    private static final Set<String> UNREAD = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
     private static Activity activity;
     private static Button bubble;
     private static Dialog dialog;
@@ -34,7 +34,7 @@ public final class Phone {
         final String text = new String(message, StandardCharsets.UTF_8);
         UI.post(() -> {
             chat(name).add(name + ": " + text);
-            if (dialog == null || !name.equals(open)) {
+            if (dialog == null || !name.equalsIgnoreCase(open)) {
                 UNREAD.add(name);
                 if (activity != null) Toast.makeText(activity, "New message from " + name, Toast.LENGTH_SHORT).show();
             } else {
