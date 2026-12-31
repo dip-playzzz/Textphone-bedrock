@@ -1,4 +1,4 @@
-// TextPhone 0.2.0: phone UI, receive, command logger for Minecraft 1.26.71.01 (arm64).
+// TextPhone 0.3.0: phone UI, receive, experimental send for Minecraft 1.26.71.01 (arm64).
 // Watches the TextPacket virtual functions. It changes no game data.
 #include <pl/Mod.hpp>
 #include <jni.h>
@@ -119,6 +119,54 @@ void deliver(uintptr_t packet) {
     env->PopLocalFrame(nullptr);
 }
 
+// ---- Sending: reuse the last /msg packet you typed, with new text ----
+constexpr uintptr_t kSendSlot = 0x13cc0aa0, kSend = 0xc3c3290, kCommandVtable = 0x13ca25b8;
+using SendFn = void (*)(void*, void*);
+SendFn gSend = nullptr;
+std::mutex gSendLock;
+void* gSender = nullptr;
+alignas(16) unsigned char gTemplate[0x200];
+std::string gPending;
+
+void sendDetour(void* sender, void* packet) {
+    std::string queued;
+    alignas(16) unsigned char copy[0x200];
+    {
+        std::lock_guard lock(gSendLock);
+        uintptr_t table = 0;
+        std::string command;
+        auto address = reinterpret_cast<uintptr_t>(packet);
+        if (safeRead(address, &table, 8) && table == gBase + kCommandVtable &&
+            readString(address + 0x30, command) && command.rfind("/msg ", 0) == 0) {
+            memset(gTemplate, 0, sizeof gTemplate);
+            if (safeRead(address, gTemplate, 0xC0)) {
+                if (!gSender) logLine("send ready");
+                gSender = sender;
+            }
+        }
+        if (!gPending.empty() && sender == gSender) {
+            queued.swap(gPending);
+            memcpy(copy, gTemplate, sizeof copy);
+        }
+    }
+    gSend(sender, packet);
+    if (queued.empty()) return;
+    // Long-form libc++ string at +0x30: even capacity with the long bit, size, data.
+    uintptr_t fields[3] = {((queued.size() + 2) & ~size_t(1)) | 1, queued.size(),
+                           reinterpret_cast<uintptr_t>(queued.c_str())};
+    memcpy(copy + 0x30, fields, sizeof fields);
+    logLine("sending from phone");
+    gSend(sender, copy);
+}
+
+jboolean nativeSend(JNIEnv* env, jclass, jbyteArray command) {
+    std::lock_guard lock(gSendLock);
+    if (!gSender || !gPending.empty()) return JNI_FALSE;
+    gPending.resize(env->GetArrayLength(command));
+    env->GetByteArrayRegion(command, 0, gPending.size(), reinterpret_cast<jbyte*>(gPending.data()));
+    return JNI_TRUE;
+}
+
 bool startUi() {
     if (!gVm) {
         void* lib = dlopen("libnativehelper.so", RTLD_NOW);
@@ -143,6 +191,8 @@ bool startUi() {
             env->NewStringUTF("textphone.Phone"));
         if (env->ExceptionCheck() || !found) break;
         gPhone = static_cast<jclass>(env->NewGlobalRef(found));
+        JNINativeMethod method{const_cast<char*>("send"), const_cast<char*>("([B)Z"), reinterpret_cast<void*>(nativeSend)};
+        if (env->RegisterNatives(gPhone, &method, 1) != JNI_OK) break;
         env->CallStaticVoidMethod(gPhone, env->GetStaticMethodID(gPhone, "start", "()V"));
         if (env->ExceptionCheck()) break;
         gReceive = env->GetStaticMethodID(gPhone, "receive", "([B[B)V");
@@ -284,6 +334,14 @@ bool watch(uintptr_t base, uintptr_t table, const uintptr_t* expected, int first
     return true;
 }
 
+void hookSend(uintptr_t base) {
+    auto* slot = reinterpret_cast<uintptr_t*>(base + kSendSlot);
+    uintptr_t value = 0;
+    if (!safeRead(reinterpret_cast<uintptr_t>(slot), &value, 8) || value != base + kSend) return logLine("send hook: wrong version");
+    gSend = reinterpret_cast<SendFn>(value);
+    logLine(write(slot, reinterpret_cast<uintptr_t>(sendDetour)) ? "send hook installed" : "send hook failed");
+}
+
 void install() {
     uintptr_t base = 0;
     for (int i = 0; i < 600 && !base; ++i) {
@@ -301,7 +359,7 @@ void install() {
     for (int i = 0; i < 30 && !(ui = startUi()); ++i) sleep(1);
     logLine(ui ? "phone ready" : "phone UI failed");
     logLine(watch(base, kTable, kExpected, 0) ? "receiving" : "receive hook failed");
-    logLine(watch(base, kCommandTable, kCommand, 9) ? "command logger ready" : "command logger failed");
+    hookSend(base);
 }
 
 class TextPhone {

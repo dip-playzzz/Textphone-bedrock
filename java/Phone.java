@@ -20,6 +20,8 @@ public final class Phone {
     private static LinearLayout body;
     private static String open;
 
+    private static native boolean send(byte[] command);
+
     public static void start() {
         UI.post(new Runnable() {
             public void run() {
@@ -179,16 +181,21 @@ public final class Phone {
         input.setTag(name);
         input.setText(draft);
         body.addView(input);
-        body.addView(button("Copy to send", v -> {
+        body.addView(button("Send", v -> {
             String text = input.getText().toString().trim();
             if (text.isEmpty()) return;
             String command = "/msg \"" + name + "\" #phone " + text;
+            if (send(command.getBytes(StandardCharsets.UTF_8))) {
+                chat(name).add("You: " + text);
+                showChat(name);
+                ((EditText) body.findViewWithTag(name)).setText("");
+                return;
+            }
+            // Not ready until one /msg has been typed this session.
             ((ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE))
                     .setPrimaryClip(ClipData.newPlainText("TextPhone", command));
-            chat(name).add("You (copied): " + text);
-            input.setText("");
             dialog.dismiss();
-            Toast.makeText(activity, "Copied. Paste it into chat and send.", Toast.LENGTH_LONG).show();
+            Toast.makeText(activity, "Copied. Paste this one into chat to enable Send.", Toast.LENGTH_LONG).show();
         }));
     }
 }
